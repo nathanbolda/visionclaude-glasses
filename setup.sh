@@ -145,7 +145,11 @@ cat > "$SESSION/.claude/settings.local.json" <<'EOF'
     "allow": [
       "mcp__visionclaude__reply",
       "mcp__visionclaude__edit_message",
-      "Read(~/.claude/channels/visionclaude/**)"
+      "Read(~/.claude/channels/visionclaude/inbox/**)"
+    ],
+    "deny": [
+      "Read(~/.claude/channels/visionclaude/.channel-token)",
+      "Read(~/.claude/channels/visionclaude/.env)"
     ]
   }
 }

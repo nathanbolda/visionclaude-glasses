@@ -22,7 +22,7 @@ import {
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import { readFileSync, writeFileSync, mkdirSync, statSync, copyFileSync, existsSync } from 'fs'
-import { homedir, networkInterfaces } from 'os'
+import { homedir, networkInterfaces, hostname as osHostname } from 'os'
 import { join, extname, basename } from 'path'
 import type { ServerWebSocket } from 'bun'
 
@@ -140,6 +140,32 @@ function checkAuth(req: Request): boolean {
   if (url.searchParams.get('token') === CHANNEL_TOKEN) return true
   return false
 }
+
+// Reject requests whose Host header is not one we expect. This blocks DNS rebinding:
+// a web page in your browser can make its own hostname resolve to 127.0.0.1 and then
+// talk to this server as if it were local (the peer address would be loopback), but the
+// browser still sends the attacker's hostname in Host. IP literals cannot be rebinding
+// targets, so they are allowed; so are localhost, this Mac's name, .local (Bonjour) and
+// .ts.net (Tailscale MagicDNS). Add others with VISIONCLAUDE_ALLOWED_HOSTS=a.example,b.example
+const EXTRA_HOSTS = (process.env.VISIONCLAUDE_ALLOWED_HOSTS ?? '')
+  .split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+const OWN_HOSTNAME = osHostname().toLowerCase()
+function hostAllowed(req: Request): boolean {
+  const raw = (req.headers.get('host') ?? '').trim().toLowerCase()
+  if (!raw) return false
+  const h = raw.startsWith('[') ? raw.slice(0, raw.indexOf(']') + 1) : raw.replace(/:\d+$/, '')
+  if (!h) return false
+  if (h === 'localhost' || h.endsWith('.localhost')) return true
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true   // IPv4 literal
+  if (h.startsWith('[') && h.endsWith(']')) return true // IPv6 literal
+  if (h.endsWith('.local') || h.endsWith('.ts.net')) return true
+  if (h === OWN_HOSTNAME || OWN_HOSTNAME.startsWith(`${h}.`)) return true
+  return EXTRA_HOSTS.includes(h)
+}
+
+// Sending iMessages from the dashboard is off unless you turn it on, and then only the
+// dashboard on this Mac (loopback) may use it. It is not used by the phone app.
+const ENABLE_IMESSAGE = process.env.VISIONCLAUDE_ENABLE_IMESSAGE === '1'
 
 function unauthorized(): Response {
   return Response.json(
@@ -439,6 +465,11 @@ Bun.serve({
   async fetch(req, server) {
     const url = new URL(req.url)
 
+    // ── DNS-rebinding guard: applies to every route ─────────────────────
+    if (!hostAllowed(req)) {
+      return new Response('forbidden host', { status: 403 })
+    }
+
     // ── WebSocket upgrade ───────────────────────────────────────────────
     if (url.pathname === '/ws') {
       if (!checkAuth(req)) return unauthorized()
@@ -453,6 +484,7 @@ Bun.serve({
         mode: 'channel',
         clients: clients.size,
         tts: !!ELEVENLABS_KEY,
+        imessage: ENABLE_IMESSAGE,
         auth: 'required',
       })
     }
@@ -476,6 +508,15 @@ Bun.serve({
       const isLocal = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1'
       if (!isLocal) {
         return Response.json({ error: 'token only available from localhost' }, { status: 403 })
+      }
+      // A page on another site (even one rebound to this address) must not read it.
+      const site = req.headers.get('sec-fetch-site')
+      if (site && site !== 'same-origin' && site !== 'none') {
+        return Response.json({ error: 'token only available to the dashboard' }, { status: 403 })
+      }
+      const origin = req.headers.get('origin')
+      if (origin && new URL(origin).host !== req.headers.get('host')) {
+        return Response.json({ error: 'token only available to the dashboard' }, { status: 403 })
       }
       return Response.json({ token: CHANNEL_TOKEN })
     }
@@ -560,6 +601,13 @@ Bun.serve({
 
     // ── Send iMessage/SMS via AppleScript ──────────────────────────────
     if (url.pathname === '/send-sms' && req.method === 'POST') {
+      if (!ENABLE_IMESSAGE) {
+        return Response.json({ error: 'iMessage sending is off. Start the server with VISIONCLAUDE_ENABLE_IMESSAGE=1 to use it from the dashboard.' }, { status: 403 })
+      }
+      const smsPeer = server.requestIP(req)?.address ?? ''
+      if (!(smsPeer === '127.0.0.1' || smsPeer === '::1' || smsPeer === '::ffff:127.0.0.1')) {
+        return Response.json({ error: 'iMessage sending is only available from this Mac' }, { status: 403 })
+      }
       if (!checkAuth(req)) return unauthorized()
       try {
         const body = await req.json() as { phone?: string; message?: string }

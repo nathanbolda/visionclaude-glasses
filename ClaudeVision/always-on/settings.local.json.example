@@ -11,12 +11,14 @@
       "mcp__visionclaude__save_reference",
       "mcp__visionclaude__save_capture",
       "mcp__homeassistant",
-      "Read(~/.claude/channels/visionclaude/**)",
+      "Read(~/.claude/channels/visionclaude/inbox/**)",
       "Read(~/home-guide/**)",
       "Edit(~/home-guide/Home Devices Guide.md)",
       "WebSearch"
     ],
     "deny": [
+      "Read(~/.claude/channels/visionclaude/.channel-token)",
+      "Read(~/.claude/channels/visionclaude/.env)",
       "Bash",
       "Write",
       "NotebookEdit",
