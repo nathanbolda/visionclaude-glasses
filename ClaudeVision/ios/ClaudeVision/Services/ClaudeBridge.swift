@@ -225,12 +225,8 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
                 let audioUrl = json["audio_url"] as? String
                 let fullAudioUrl: String?
                 if let audioPath = audioUrl {
-                    // The server requires the channel token for /files/ too.
-                    var comps = URLComponents(string: "http://\(self.config.cleanHost):\(self.config.safePort)\(audioPath)")
-                    if !self.config.trimmedToken.isEmpty {
-                        let existing = comps?.queryItems ?? []
-                        comps?.queryItems = existing + [URLQueryItem(name: "token", value: self.config.trimmedToken)]
-                    }
+                    // The server signs this URL (short-lived), so the channel token is not sent in the query string.
+                    let comps = URLComponents(string: "http://\(self.config.cleanHost):\(self.config.safePort)\(audioPath)")
                     fullAudioUrl = comps?.url?.absoluteString
                 } else {
                     fullAudioUrl = nil

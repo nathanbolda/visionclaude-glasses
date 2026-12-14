@@ -8,7 +8,7 @@ struct ClaudeConfig: Codable {
     var speechPauseThreshold: TimeInterval = 2.0
     var elevenLabsAPIKey: String = ""
     var elevenLabsVoiceId: String = "21m00Tcm4TlvDq8ikWAM" // Rachel (default)
-    var channelToken: String = ""
+    var channelToken: String = ""   // stored in the Keychain, never in UserDefaults (see save/load)
     /// Optional second address for the same Mac, used when the home host can't be
     /// reached, e.g. the Mac's Tailscale name (my-mac.tailnet.ts.net) for use away from home.
     var awayHost: String = ""
@@ -105,7 +105,10 @@ struct ClaudeConfig: Codable {
 
     private static let storageKey = "ClaudeConfig"
 
+    /// Secrets are kept in the Keychain; the JSON in UserDefaults leaves them out.
     func save() {
+        SecretStore.set(channelToken, for: SecretStore.channelTokenAccount)
+        SecretStore.set(elevenLabsAPIKey, for: SecretStore.elevenLabsAccount)
         if let data = try? JSONEncoder().encode(self) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
         }
@@ -113,10 +116,88 @@ struct ClaudeConfig: Codable {
 
     static func load() -> ClaudeConfig {
         guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let config = try? JSONDecoder().decode(ClaudeConfig.self, from: data) else {
-            return ClaudeConfig()
+              var config = try? JSONDecoder().decode(ClaudeConfig.self, from: data) else {
+            var fresh = ClaudeConfig()
+            fresh.channelToken = SecretStore.get(SecretStore.channelTokenAccount)
+            fresh.elevenLabsAPIKey = SecretStore.get(SecretStore.elevenLabsAccount)
+            return fresh
         }
+        // Older builds saved these two values in plain UserDefaults JSON. If the Keychain
+        // has a value it wins; otherwise move the old value into the Keychain, then
+        // rewrite the stored JSON without it.
+        var migrated = false
+        let kcToken = SecretStore.get(SecretStore.channelTokenAccount)
+        if !kcToken.isEmpty { config.channelToken = kcToken } else if !config.channelToken.isEmpty { migrated = true }
+        let kcKey = SecretStore.get(SecretStore.elevenLabsAccount)
+        if !kcKey.isEmpty { config.elevenLabsAPIKey = kcKey } else if !config.elevenLabsAPIKey.isEmpty { migrated = true }
+        if migrated { config.save() }
         return config
+    }
+}
+
+/// Generic Keychain storage for the app's secrets (channel token, ElevenLabs key).
+/// `ThisDeviceOnly` keeps them out of backups and device migration.
+enum SecretStore {
+    static let channelTokenAccount = "channel-token"
+    static let elevenLabsAccount = "elevenlabs-key"
+    private static let service = "visionclaude.secrets"
+
+    static func get(_ account: String) -> String {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    static func set(_ value: String, for account: String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { SecItemDelete(base as CFDictionary); return }
+        let data = Data(trimmed.utf8)
+        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = base
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(add as CFDictionary, nil)
+        }
+    }
+}
+
+// Explicit keys: decoding still reads the two secret keys (to migrate old saves), encoding omits them.
+extension ClaudeConfig {
+    enum CodingKeys: String, CodingKey {
+        case gatewayHost, gatewayPort, videoFrameInterval, videoJPEGQuality, speechPauseThreshold
+        case elevenLabsAPIKey, elevenLabsVoiceId, channelToken, awayHost
+        case homeAssistantURL, homeAssistantFirst, filmingMode, homeAssistantVoice, listenMode, wakeWord
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(gatewayHost, forKey: .gatewayHost)
+        try c.encode(gatewayPort, forKey: .gatewayPort)
+        try c.encode(videoFrameInterval, forKey: .videoFrameInterval)
+        try c.encode(videoJPEGQuality, forKey: .videoJPEGQuality)
+        try c.encode(speechPauseThreshold, forKey: .speechPauseThreshold)
+        try c.encode(elevenLabsVoiceId, forKey: .elevenLabsVoiceId)
+        try c.encode(awayHost, forKey: .awayHost)
+        try c.encode(homeAssistantURL, forKey: .homeAssistantURL)
+        try c.encode(homeAssistantFirst, forKey: .homeAssistantFirst)
+        try c.encode(filmingMode, forKey: .filmingMode)
+        try c.encode(homeAssistantVoice, forKey: .homeAssistantVoice)
+        try c.encode(listenMode, forKey: .listenMode)
+        try c.encode(wakeWord, forKey: .wakeWord)
     }
 }
 

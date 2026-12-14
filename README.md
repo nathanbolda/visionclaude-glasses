@@ -251,6 +251,12 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for details.
 ## Security notes
 
 - The channel server listens on your local network so the phone can reach it. Every endpoint except `/health` and `/local-ip` needs the token, which is stored at `~/.claude/channels/visionclaude/.channel-token` (owner-only).
+- Requests from outside a private network (home LAN, loopback, Tailscale) are refused unless `VISIONCLAUDE_ALLOW_PUBLIC=1`. Set `VISIONCLAUDE_HOST` to your Tailscale IP to listen on your tailnet only.
+- The token is sent in the `Authorization` header. Reply audio uses short-lived signed URLs, so the token is not put in URLs. `?token=` is off unless `VISIONCLAUDE_ALLOW_QUERY_TOKEN=1`.
+- Traffic on your home Wi-Fi is plain HTTP/WebSocket (camera frames and what you say included). Over Tailscale it is encrypted by WireGuard. For TLS on the LAN, put the server behind `tailscale serve` or a reverse proxy with a certificate and use `https`/`wss`.
+- Camera frames and reply audio are deleted after 24 hours (`VISIONCLAUDE_RETENTION_HOURS`, `0` keeps them). Files attached to a reply must be inside the channel's own folders or the photo/notes folders you configured.
+- The channel token and ElevenLabs key are stored in the iPhone Keychain, and the ElevenLabs key file on the Mac is owner-only. Only `ELEVENLABS_API_KEY` and `ELEVENLABS_VOICE_ID` are read from `.env`.
+- Home Assistant: the Claude session can use every tool Home Assistant exposes to Assist. Do not expose locks, garage doors, alarm panels or anything you would not want triggered by a spoken or photographed instruction, and keep `mcp__homeassistant` allow-rules as narrow as your setup allows. Prompt text alone is not a safety control.
 - `start.sh` runs with normal approval prompts. Running Claude Code with permission checks bypassed would let anyone who has your token (or can talk near your glasses) act on your Mac without asking. Not recommended.
 
 ## License and credits
