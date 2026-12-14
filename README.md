@@ -24,7 +24,7 @@ This is a fixed and updated version of [VisionClaude](https://github.com/mrdulas
 - **No race on startup.** The session waits until the SDK has actually found your glasses (the original failed with `noEligibleDevice`).
 - **Automatic retries,** clear error messages (firmware update needed, power-cycle the glasses).
 - **No launch crash.** The original had the author's computer name hard-coded as the server and force-unwrapped it. The host now starts blank, and pasted values like `http://192.168.1.20:18790/` are cleaned up.
-- **Security fixes on the Mac server.** The channel token could be read by any device on your Wi-Fi by faking a `Host: localhost` header. That's fixed, the files endpoint now requires the token, and the iMessage endpoint sanitizes recipients.
+- **Security fixes on the Mac server.** The channel token could be read by any device on your Wi-Fi by faking a `Host: localhost` header. That's fixed, the files endpoint now requires the token, and the iMessage endpoint sanitizes recipients. In this fork the server also rejects requests with an unexpected `Host` header (blocks DNS rebinding), the dashboard's iMessage sender is off unless `VISIONCLAUDE_ENABLE_IMESSAGE=1` and only works from the Mac itself, and Claude can read only the `inbox/` folder (not the token or `.env`).
 - **No one else's secrets or settings.** The original repo shipped the author's Claude Code permissions file and MCP config (including a live API key). None of that is here; your own settings live in files git ignores.
 - **Works away from home.** An optional Away Host (your Mac's Tailscale name) is used automatically when the home address can't be reached, and the app reconnects when the phone moves between Wi-Fi and cellular.
 - **Glasses button and wake word.** Press the glasses' capture button once to talk, double-press to talk *and* show Claude what you're looking at, or say "Hey Claude" (any wake word you choose). Chimes tell you when it's listening, when your request was sent, and when it stopped.
@@ -251,6 +251,12 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for details.
 ## Security notes
 
 - The channel server listens on your local network so the phone can reach it. Every endpoint except `/health` and `/local-ip` needs the token, which is stored at `~/.claude/channels/visionclaude/.channel-token` (owner-only).
+- Requests from outside a private network (home LAN, loopback, Tailscale) are refused unless `VISIONCLAUDE_ALLOW_PUBLIC=1`. Set `VISIONCLAUDE_HOST` to your Tailscale IP to listen on your tailnet only.
+- The token is sent in the `Authorization` header. Reply audio uses short-lived signed URLs, so the token is not put in URLs. `?token=` is off unless `VISIONCLAUDE_ALLOW_QUERY_TOKEN=1`.
+- Traffic on your home Wi-Fi is plain HTTP/WebSocket (camera frames and what you say included). Over Tailscale it is encrypted by WireGuard. For TLS on the LAN, put the server behind `tailscale serve` or a reverse proxy with a certificate and use `https`/`wss`.
+- Camera frames and reply audio are deleted after 24 hours (`VISIONCLAUDE_RETENTION_HOURS`, `0` keeps them). Files attached to a reply must be inside the channel's own folders or the photo/notes folders you configured.
+- The channel token and ElevenLabs key are stored in the iPhone Keychain, and the ElevenLabs key file on the Mac is owner-only. Only `ELEVENLABS_API_KEY` and `ELEVENLABS_VOICE_ID` are read from `.env`.
+- Home Assistant: the Claude session can use every tool Home Assistant exposes to Assist. Do not expose locks, garage doors, alarm panels or anything you would not want triggered by a spoken or photographed instruction, and keep `mcp__homeassistant` allow-rules as narrow as your setup allows. Prompt text alone is not a safety control.
 - `start.sh` runs with normal approval prompts. Running Claude Code with permission checks bypassed would let anyone who has your token (or can talk near your glasses) act on your Mac without asking. Not recommended.
 
 ## License and credits

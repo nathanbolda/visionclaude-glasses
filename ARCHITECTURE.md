@@ -62,7 +62,8 @@ Meta's SDK uses Wi-Fi for camera streaming only when the app has the Hotspot Con
 | `/ws` | token | phone ↔ Claude messages |
 | `/upload`, `/message` | token | phone → Claude |
 | `/files/<name>` | token | TTS audio for the phone |
-| `/activity`, `/config/tts`, `/send-sms` | token | dashboard features |
+| `/activity`, `/config/tts` | token | dashboard features |
+| `/send-sms` | token + loopback + `VISIONCLAUDE_ENABLE_IMESSAGE=1` | dashboard iMessage sender, off by default |
 
 ## Gateway Mode (`server/`)
 

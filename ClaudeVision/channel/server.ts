@@ -21,9 +21,10 @@ import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
-import { readFileSync, writeFileSync, mkdirSync, statSync, copyFileSync, existsSync } from 'fs'
-import { homedir, networkInterfaces } from 'os'
-import { join, extname, basename } from 'path'
+import { readFileSync, writeFileSync, mkdirSync, statSync, copyFileSync, existsSync, readdirSync, unlinkSync, chmodSync, realpathSync } from 'fs'
+import { createHmac, timingSafeEqual } from 'crypto'
+import { homedir, networkInterfaces, hostname as osHostname } from 'os'
+import { join, extname, basename, resolve, sep } from 'path'
 import type { ServerWebSocket } from 'bun'
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -53,16 +54,20 @@ const LOCAL_TZ = process.env.VISIONCLAUDE_TZ || Intl.DateTimeFormat().resolvedOp
 const ACTIVITY_DB = process.env.VISIONCLAUDE_ACTIVITY_DB || ''
 const ACTIVITY_WHERE = process.env.VISIONCLAUDE_ACTIVITY_WHERE || 'Glasses'
 
-// Load .env for ElevenLabs key
+// Load .env for ElevenLabs key. Only these two settings are read from it, so a bad
+// line in the file cannot change the token, ports or folders.
+const ENV_FILE_KEYS = new Set(['ELEVENLABS_API_KEY', 'ELEVENLABS_VOICE_ID'])
 try {
   for (const line of readFileSync(ENV_FILE, 'utf8').split('\n')) {
     const m = line.match(/^(\w+)=(.*)$/)
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2]
+    if (m && ENV_FILE_KEYS.has(m[1]) && process.env[m[1]] === undefined) process.env[m[1]] = m[2]
   }
+  chmodSync(ENV_FILE, 0o600)
 } catch {}
 
 let ELEVENLABS_KEY = process.env.ELEVENLABS_API_KEY ?? ''
-const ELEVENLABS_VOICE = process.env.ELEVENLABS_VOICE_ID ?? 'XB0fDUnXU5powFXDhCwa' // Charlotte
+const VOICE_ID_RE = /^[A-Za-z0-9]{10,40}$/
+const ELEVENLABS_VOICE = VOICE_ID_RE.test(process.env.ELEVENLABS_VOICE_ID ?? '') ? process.env.ELEVENLABS_VOICE_ID! : 'XB0fDUnXU5powFXDhCwa' // Charlotte
 const ELEVENLABS_MODEL = 'eleven_flash_v2_5'
 
 // ── Local time helpers ───────────────────────────────────────────────────
@@ -131,15 +136,85 @@ function loadOrCreateToken(): string {
 }
 const CHANNEL_TOKEN = process.env.VISIONCLAUDE_TOKEN ?? loadOrCreateToken()
 
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a), y = Buffer.from(b)
+  return x.length === y.length && timingSafeEqual(x, y)
+}
+
+// ?token= in the URL is off by default (URLs end up in logs); the app sends the Authorization header.
+const ALLOW_QUERY_TOKEN = process.env.VISIONCLAUDE_ALLOW_QUERY_TOKEN === '1'
+
 function checkAuth(req: Request): boolean {
   // Check Authorization header: "Bearer <token>"
-  const authHeader = req.headers.get('authorization')
-  if (authHeader === `Bearer ${CHANNEL_TOKEN}`) return true
-  // Check query param: ?token=<token>
-  const url = new URL(req.url)
-  if (url.searchParams.get('token') === CHANNEL_TOKEN) return true
+  const authHeader = req.headers.get('authorization') ?? ''
+  if (safeEqual(authHeader, `Bearer ${CHANNEL_TOKEN}`)) return true
+  if (ALLOW_QUERY_TOKEN) {
+    const url = new URL(req.url)
+    const q = url.searchParams.get('token')
+    if (q && safeEqual(q, CHANNEL_TOKEN)) return true
+  }
   return false
 }
+
+// Reply audio is fetched by the phone's audio player, which can't add headers, so the
+// server hands out short-lived signed URLs instead of putting the channel token in the URL.
+const FILE_URL_TTL_MS = 10 * 60 * 1000
+function signFile(name: string, exp: number): string {
+  return createHmac('sha256', CHANNEL_TOKEN).update(`${name}.${exp}`).digest('hex')
+}
+function signedFilePath(name: string): string {
+  const exp = Date.now() + FILE_URL_TTL_MS
+  return `/files/${name}?exp=${exp}&sig=${signFile(name, exp)}`
+}
+function validFileSignature(name: string, url: URL): boolean {
+  const exp = Number(url.searchParams.get('exp'))
+  const sig = url.searchParams.get('sig') ?? ''
+  if (!Number.isFinite(exp) || exp < Date.now()) return false
+  return safeEqual(sig, signFile(name, exp))
+}
+
+// Reject requests whose Host header is not one we expect. This blocks DNS rebinding:
+// a web page in your browser can make its own hostname resolve to 127.0.0.1 and then
+// talk to this server as if it were local (the peer address would be loopback), but the
+// browser still sends the attacker's hostname in Host. IP literals cannot be rebinding
+// targets, so they are allowed; so are localhost, this Mac's name, .local (Bonjour) and
+// .ts.net (Tailscale MagicDNS). Add others with VISIONCLAUDE_ALLOWED_HOSTS=a.example,b.example
+const EXTRA_HOSTS = (process.env.VISIONCLAUDE_ALLOWED_HOSTS ?? '')
+  .split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+const OWN_HOSTNAME = osHostname().toLowerCase()
+function hostAllowed(req: Request): boolean {
+  const raw = (req.headers.get('host') ?? '').trim().toLowerCase()
+  if (!raw) return false
+  const h = raw.startsWith('[') ? raw.slice(0, raw.indexOf(']') + 1) : raw.replace(/:\d+$/, '')
+  if (!h) return false
+  if (h === 'localhost' || h.endsWith('.localhost')) return true
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true   // IPv4 literal
+  if (h.startsWith('[') && h.endsWith(']')) return true // IPv6 literal
+  if (h.endsWith('.local') || h.endsWith('.ts.net')) return true
+  if (h === OWN_HOSTNAME || OWN_HOSTNAME.startsWith(`${h}.`)) return true
+  return EXTRA_HOSTS.includes(h)
+}
+
+// The server listens on all interfaces by default so the phone can reach it. Refuse peers
+// that are not on a private network, loopback or Tailscale, in case a port gets forwarded
+// to the internet. VISIONCLAUDE_ALLOW_PUBLIC=1 turns this off.
+const ALLOW_PUBLIC = process.env.VISIONCLAUDE_ALLOW_PUBLIC === '1'
+function peerAllowed(addr: string): boolean {
+  if (ALLOW_PUBLIC) return true
+  const a = addr.replace(/^::ffff:/i, '').toLowerCase()
+  if (a === '::1' || a === '127.0.0.1') return true
+  const m = a.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
+  if (m) {
+    const [o1, o2] = [Number(m[1]), Number(m[2])]
+    return o1 === 10 || o1 === 127 || (o1 === 172 && o2 >= 16 && o2 <= 31) || (o1 === 192 && o2 === 168)
+      || (o1 === 169 && o2 === 254) || (o1 === 100 && o2 >= 64 && o2 <= 127)
+  }
+  return a.startsWith('fe80:') || a.startsWith('fc') || a.startsWith('fd')   // link-local, unique-local, Tailscale ULA
+}
+
+// Sending iMessages from the dashboard is off unless you turn it on, and then only the
+// dashboard on this Mac (loopback) may use it. It is not used by the phone app.
+const ENABLE_IMESSAGE = process.env.VISIONCLAUDE_ENABLE_IMESSAGE === '1'
 
 function unauthorized(): Response {
   return Response.json(
@@ -203,12 +278,46 @@ async function generateTTS(text: string): Promise<string | undefined> {
     const buf = Buffer.from(await resp.arrayBuffer())
     const name = `tts-${Date.now()}.mp3`
     writeFileSync(join(OUTBOX_DIR, name), buf)
-    return `/files/${name}`
+    return signedFilePath(name)
   } catch (e) {
     log(`TTS error: ${e}`)
     return undefined
   }
 }
+
+// Only files inside the channel's own folders (and the folders you configured for
+// photos and notes) may be attached to a reply. Anything else, e.g. ~/.ssh, is refused.
+function assertAllowedFile(p: string): void {
+  let real: string
+  try { real = realpathSync(resolve(p)) } catch { throw new Error('file not found') }
+  const roots = [INBOX_DIR, OUTBOX_DIR, REFERENCE_DIR, CAPTURE_PHOTO_DIR, CAPTURE_INBOX_DIR]
+    .filter(Boolean)
+    .map(d => { try { return realpathSync(resolve(d)) } catch { return resolve(d) } })
+  const base = (r: string) => r.endsWith(sep) ? r : r + sep
+  if (!roots.some(r => real === r || real.startsWith(base(r)))) {
+    throw new Error('that file is outside the folders the glasses channel may attach')
+  }
+}
+
+// ── Retention: camera frames and TTS audio are deleted after a while ─────────
+// VISIONCLAUDE_RETENTION_HOURS (default 24; 0 = keep forever). Only INBOX/OUTBOX are touched.
+const RETENTION_HOURS = Number(process.env.VISIONCLAUDE_RETENTION_HOURS ?? 24)
+function purgeOld() {
+  if (!(RETENTION_HOURS > 0)) return
+  const cutoff = Date.now() - RETENTION_HOURS * 3600_000
+  for (const dir of [INBOX_DIR, OUTBOX_DIR]) {
+    let names: string[] = []
+    try { names = readdirSync(dir) } catch { continue }
+    for (const n of names) {
+      try {
+        const f = join(dir, n)
+        if (statSync(f).isFile() && statSync(f).mtimeMs < cutoff) unlinkSync(f)
+      } catch {}
+    }
+  }
+}
+purgeOld()
+setInterval(purgeOld, 3600_000).unref?.()
 
 // ── MCP Channel Server ──────────────────────────────────────────────────────
 const mcp = new Server(
@@ -309,6 +418,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // Handle file attachments
         const files = (args.files as string[] | undefined) ?? []
         if (files[0]) {
+          assertAllowedFile(files[0])
           mkdirSync(OUTBOX_DIR, { recursive: true })
           const ext = extname(files[0]).toLowerCase()
           const out = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`
@@ -439,6 +549,16 @@ Bun.serve({
   async fetch(req, server) {
     const url = new URL(req.url)
 
+    const peerAddr = server.requestIP(req)?.address ?? ''
+    if (!peerAllowed(peerAddr)) {
+      return new Response('forbidden network', { status: 403 })
+    }
+
+    // ── DNS-rebinding guard: applies to every route ─────────────────────
+    if (!hostAllowed(req)) {
+      return new Response('forbidden host', { status: 403 })
+    }
+
     // ── WebSocket upgrade ───────────────────────────────────────────────
     if (url.pathname === '/ws') {
       if (!checkAuth(req)) return unauthorized()
@@ -453,6 +573,7 @@ Bun.serve({
         mode: 'channel',
         clients: clients.size,
         tts: !!ELEVENLABS_KEY,
+        imessage: ENABLE_IMESSAGE,
         auth: 'required',
       })
     }
@@ -477,19 +598,27 @@ Bun.serve({
       if (!isLocal) {
         return Response.json({ error: 'token only available from localhost' }, { status: 403 })
       }
+      // A page on another site (even one rebound to this address) must not read it.
+      const site = req.headers.get('sec-fetch-site')
+      if (site && site !== 'same-origin' && site !== 'none') {
+        return Response.json({ error: 'token only available to the dashboard' }, { status: 403 })
+      }
+      const origin = req.headers.get('origin')
+      if (origin && new URL(origin).host !== req.headers.get('host')) {
+        return Response.json({ error: 'token only available to the dashboard' }, { status: 403 })
+      }
       return Response.json({ token: CHANNEL_TOKEN })
     }
 
     // ── Serve files (TTS audio, attachments) — token required ──────────
     if (url.pathname.startsWith('/files/')) {
-      if (!checkAuth(req)) return unauthorized()
       const f = url.pathname.slice(7)
-      if (f.includes('..') || f.includes('/')) return new Response('bad', { status: 400 })
+      if (f.includes('..') || f.includes('/') || f.includes('\\')) return new Response('bad', { status: 400 })
+      if (!checkAuth(req) && !validFileSignature(f, url)) return unauthorized()
       try {
         return new Response(readFileSync(join(OUTBOX_DIR, f)), {
           headers: {
             'content-type': mime(extname(f).toLowerCase()),
-            'access-control-allow-origin': '*',
           },
         })
       } catch {
@@ -560,6 +689,13 @@ Bun.serve({
 
     // ── Send iMessage/SMS via AppleScript ──────────────────────────────
     if (url.pathname === '/send-sms' && req.method === 'POST') {
+      if (!ENABLE_IMESSAGE) {
+        return Response.json({ error: 'iMessage sending is off. Start the server with VISIONCLAUDE_ENABLE_IMESSAGE=1 to use it from the dashboard.' }, { status: 403 })
+      }
+      const smsPeer = server.requestIP(req)?.address ?? ''
+      if (!(smsPeer === '127.0.0.1' || smsPeer === '::1' || smsPeer === '::ffff:127.0.0.1')) {
+        return Response.json({ error: 'iMessage sending is only available from this Mac' }, { status: 403 })
+      }
       if (!checkAuth(req)) return unauthorized()
       try {
         const body = await req.json() as { phone?: string; message?: string }
@@ -609,16 +745,20 @@ Bun.serve({
       try {
         const body = await req.json() as { key?: string }
         if (!body.key) return Response.json({ error: 'missing key' }, { status: 400 })
+        if (typeof body.key !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(body.key)) {
+          return Response.json({ error: 'key has an unexpected format' }, { status: 400 })
+        }
         mkdirSync(STATE_DIR, { recursive: true })
         // Read existing .env, update or add ELEVENLABS_API_KEY
         let envContent = ''
         try { envContent = readFileSync(ENV_FILE, 'utf8') } catch {}
         if (envContent.includes('ELEVENLABS_API_KEY=')) {
-          envContent = envContent.replace(/ELEVENLABS_API_KEY=.*/, `ELEVENLABS_API_KEY=${body.key}`)
+          envContent = envContent.replace(/ELEVENLABS_API_KEY=.*/, () => `ELEVENLABS_API_KEY=${body.key}`)
         } else {
           envContent += `\nELEVENLABS_API_KEY=${body.key}`
         }
-        writeFileSync(ENV_FILE, envContent.trim() + '\n')
+        writeFileSync(ENV_FILE, envContent.trim() + '\n', { mode: 0o600 })
+        try { chmodSync(ENV_FILE, 0o600) } catch {}
         // Update in-memory key immediately — no restart needed
         ELEVENLABS_KEY = body.key
         process.env.ELEVENLABS_API_KEY = body.key
@@ -687,6 +827,7 @@ Bun.serve({
 })
 
 log(`🚀 VisionClaude channel running on http://${BIND_HOST}:${PORT}`)
+if (BIND_HOST === '0.0.0.0') log('   ⚠ Listening on all interfaces. Set VISIONCLAUDE_HOST to your Tailscale IP to limit it to your tailnet.')
 log(`   WebSocket: ws://localhost:${PORT}/ws`)
 log(`   Health:    http://localhost:${PORT}/health`)
 log(`   Upload:    POST http://localhost:${PORT}/upload`)
