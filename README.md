@@ -42,7 +42,7 @@ This is a fixed and updated version of [VisionClaude](https://github.com/mrdulas
 |---|---|
 | **Mac** | Xcode **26.4 or later** (needs macOS 26.2+). Homebrew. |
 | **Claude Code** | Installed and signed in: [claude.com/claude-code](https://claude.com/claude-code) |
-| **iPhone** | iOS 17.2+, plus a USB cable that carries data (not charge-only) |
+| **iPhone** | iOS 17.2+, plus a USB cable that carries data (not charge-only). **Android phone instead?** See [ClaudeVision/android](ClaudeVision/android/README.md). |
 | **Glasses** | Ray-Ban Meta (Gen 1 or Gen 2), Ray-Ban Meta Optics, Oakley Meta HSTN or Vanguard, or Meta Ray-Ban Display. Glasses firmware **V130+**, Meta AI app **V292+** (Meta's minimums for SDK 1.1). Only Gen 2 has been tested. |
 | **Apple ID** | A free one works. See [Free vs paid Apple account](#free-vs-paid-apple-account). |
 
@@ -239,6 +239,7 @@ ClaudeVision/
 ├── channel/      Mac/server side: MCP channel server + WebSocket + dashboard (Bun)
 ├── session-template/  CLAUDE.md instructions for the glasses session
 ├── always-on/    run.sh, systemd units, example .mcp.json / settings, home guide template
+├── android/      Android app (Kotlin, Jetpack Compose), for phones like the Galaxy Z Fold 7
 ├── ios/          iPhone app (SwiftUI) — generated with XcodeGen from project.yml
 │   └── Config/   Base.xcconfig (defaults) + your Local.xcconfig (ignored)
 └── server/       Gateway Mode (standalone, uses an Anthropic API key) — unchanged from the original, not tested here

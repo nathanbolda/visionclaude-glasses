@@ -113,31 +113,40 @@ struct HomeAssistantClient {
 
 /// The Home Assistant token lives in the iOS Keychain, not in UserDefaults.
 enum HomeAssistantToken {
-    private static let service = "visionclaude.homeassistant"
-    private static let account = "token"
+    private static let secret = KeychainSecret(service: "visionclaude.homeassistant", account: "token")
+    static func load() -> String { secret.load() }
+    static func save(_ token: String) { secret.save(token) }
+}
 
-    static func load() -> String {
-        let query: [String: Any] = [
+/// One string kept in the iOS Keychain, readable after the first unlock and never
+/// copied to other devices or backups.
+struct KeychainSecret {
+    let service: String
+    let account: String
+
+    private var base: [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
         ]
+    }
+
+    func load() -> String {
+        var query = base
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data else { return "" }
         return String(data: data, encoding: .utf8) ?? ""
     }
 
-    static func save(_ token: String) {
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
+    func save(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Settings save on every keystroke; skip the Keychain when nothing changed.
+        guard trimmed != load() else { return }
         SecItemDelete(base as CFDictionary)
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         var add = base
         add[kSecValueData as String] = Data(trimmed.utf8)

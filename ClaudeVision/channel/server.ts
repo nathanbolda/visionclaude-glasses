@@ -21,7 +21,7 @@ import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
-import { readFileSync, writeFileSync, mkdirSync, statSync, copyFileSync, existsSync } from 'fs'
+import { readFileSync, writeFileSync, mkdirSync, statSync, copyFileSync, existsSync, chmodSync } from 'fs'
 import { homedir, networkInterfaces } from 'os'
 import { join, extname, basename } from 'path'
 import type { ServerWebSocket } from 'bun'
@@ -433,6 +433,29 @@ function mime(ext: string) {
   return m[ext] ?? 'application/octet-stream'
 }
 
+// The phone says where a message came from. Only these two values are accepted:
+// the value ends up in a file name, so anything else could write outside the inbox.
+function cleanSource(raw: unknown): 'iphone' | 'rayban' {
+  return raw === 'rayban' ? 'rayban' : 'iphone'
+}
+
+// Uploaded files keep only a known image extension; anything else is saved as .jpg.
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.heic', '.webp', '.gif'])
+function imageExt(name: string): string {
+  const ext = extname(name).toLowerCase()
+  return IMAGE_EXTS.has(ext) ? ext : '.jpg'
+}
+
+// A page on another site can point its own domain at 127.0.0.1 ("DNS rebinding")
+// and so make requests that come from this Mac. The browser still sends that
+// site's name in Host, so local-only endpoints also check Host.
+const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]'])
+function hostIsLocal(req: Request): boolean {
+  const host = (req.headers.get('host') ?? '').toLowerCase()
+  const name = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0]
+  return LOCAL_HOSTNAMES.has(name)
+}
+
 Bun.serve({
   port: PORT,
   hostname: BIND_HOST,
@@ -474,7 +497,7 @@ Bun.serve({
       // Trust the socket's peer address, not the Host header (any LAN device can fake that)
       const peer = server.requestIP(req)?.address ?? ''
       const isLocal = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1'
-      if (!isLocal) {
+      if (!isLocal || !hostIsLocal(req)) {
         return Response.json({ error: 'token only available from localhost' }, { status: 403 })
       }
       return Response.json({ token: CHANNEL_TOKEN })
@@ -508,14 +531,13 @@ Bun.serve({
         const form = await req.formData()
         const id = String(form.get('id') ?? nextId())
         const text = String(form.get('text') ?? '')
-        const source = (String(form.get('source') ?? 'iphone')) as 'iphone' | 'rayban'
+        const source = cleanSource(form.get('source'))
         const f = form.get('image') ?? form.get('file')
 
         let image: { path: string; name: string } | undefined
         if (f instanceof File && f.size > 0) {
           mkdirSync(INBOX_DIR, { recursive: true })
-          const ext = extname(f.name).toLowerCase() || '.jpg'
-          const path = join(INBOX_DIR, `${Date.now()}-${source}${ext}`)
+          const path = join(INBOX_DIR, `${Date.now()}-${source}${imageExt(f.name)}`)
           writeFileSync(path, Buffer.from(await f.arrayBuffer()))
           image = { path, name: f.name }
           log(`📷 saved ${source} image: ${path} (${(f.size / 1024).toFixed(0)}KB)`)
@@ -531,7 +553,7 @@ Bun.serve({
       return (async () => {
         const body = await req.json() as { text?: string; source?: string; id?: string }
         const id = body.id ?? nextId()
-        const source = (body.source ?? 'iphone') as 'iphone' | 'rayban'
+        const source = cleanSource(body.source)
         const text = body.text ?? ''
         deliver(id, text, source)
         logActivity({ ts: new Date().toISOString(), direction: 'in', source, text: text.slice(0, 100) })
@@ -609,16 +631,22 @@ Bun.serve({
       try {
         const body = await req.json() as { key?: string }
         if (!body.key) return Response.json({ error: 'missing key' }, { status: 400 })
+        // A key is letters, digits, '_' and '-'. Rejecting anything else stops a
+        // line break from adding other settings to .env.
+        if (typeof body.key !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(body.key)) {
+          return Response.json({ error: 'invalid key' }, { status: 400 })
+        }
         mkdirSync(STATE_DIR, { recursive: true })
         // Read existing .env, update or add ELEVENLABS_API_KEY
         let envContent = ''
         try { envContent = readFileSync(ENV_FILE, 'utf8') } catch {}
         if (envContent.includes('ELEVENLABS_API_KEY=')) {
-          envContent = envContent.replace(/ELEVENLABS_API_KEY=.*/, `ELEVENLABS_API_KEY=${body.key}`)
+          envContent = envContent.replace(/ELEVENLABS_API_KEY=.*/, () => `ELEVENLABS_API_KEY=${body.key}`)
         } else {
           envContent += `\nELEVENLABS_API_KEY=${body.key}`
         }
-        writeFileSync(ENV_FILE, envContent.trim() + '\n')
+        writeFileSync(ENV_FILE, envContent.trim() + '\n', { mode: 0o600 })
+        chmodSync(ENV_FILE, 0o600) // mode above applies only when the file is new
         // Update in-memory key immediately — no restart needed
         ELEVENLABS_KEY = body.key
         process.env.ELEVENLABS_API_KEY = body.key
@@ -663,7 +691,7 @@ Bun.serve({
           image?: string  // base64
         }
         const id = msg.id ?? nextId()
-        const source = (msg.source ?? 'iphone') as 'iphone' | 'rayban'
+        const source = cleanSource(msg.source)
 
         // If image is included as base64, save to disk
         let image: { path: string; name: string } | undefined

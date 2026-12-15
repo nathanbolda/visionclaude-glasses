@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Mac server speaks plain HTTP/WebSocket on your home network (as in the iPhone app).
+  Android can't limit cleartext to private IP ranges, so it is allowed here; the app only
+  ever connects to the hosts you type in Settings. Away from home use your Mac's Tailscale
+  name, whose traffic Tailscale already encrypts.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

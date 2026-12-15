@@ -105,16 +105,36 @@ struct ClaudeConfig: Codable {
 
     private static let storageKey = "ClaudeConfig"
 
+    // The channel token and ElevenLabs key are kept in the Keychain. UserDefaults
+    // is a plain file that also goes into unencrypted backups, so they're blanked
+    // there.
+    private static let channelTokenSecret = KeychainSecret(service: "visionclaude.channel", account: "token")
+    private static let elevenLabsSecret = KeychainSecret(service: "visionclaude.elevenlabs", account: "apiKey")
+
     func save() {
-        if let data = try? JSONEncoder().encode(self) {
+        Self.channelTokenSecret.save(channelToken)
+        Self.elevenLabsSecret.save(elevenLabsAPIKey)
+        var stored = self
+        stored.channelToken = ""
+        stored.elevenLabsAPIKey = ""
+        if let data = try? JSONEncoder().encode(stored) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
         }
     }
 
     static func load() -> ClaudeConfig {
         guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let config = try? JSONDecoder().decode(ClaudeConfig.self, from: data) else {
+              var config = try? JSONDecoder().decode(ClaudeConfig.self, from: data) else {
             return ClaudeConfig()
+        }
+        // Settings saved by an older build still have the secrets in UserDefaults:
+        // move them to the Keychain once, then remove them from UserDefaults.
+        let legacy = !config.channelToken.isEmpty || !config.elevenLabsAPIKey.isEmpty
+        if legacy {
+            config.save()
+        } else {
+            config.channelToken = channelTokenSecret.load()
+            config.elevenLabsAPIKey = elevenLabsSecret.load()
         }
         return config
     }
