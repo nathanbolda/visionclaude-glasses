@@ -1,0 +1,124 @@
+name: iOS unsigned build
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned ARM64 iOS IPA
+    runs-on: macos-26
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode version
+        shell: bash
+        run: |
+          xcodebuild -version
+          version="$(xcodebuild -version | awk '/^Xcode / {print $2}')"
+          python3 - "$version" <<'PY'
+          import sys
+
+          version = tuple(int(part) for part in sys.argv[1].split("."))
+          if version < (26, 4, 1):
+              raise SystemExit(f"Xcode 26.4.1 or newer is required; found {sys.argv[1]}")
+          PY
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ClaudeVision/ios
+        run: xcodegen generate --spec project.yml
+
+      - name: Resolve Swift packages
+        working-directory: ClaudeVision/ios
+        run: xcodebuild -resolvePackageDependencies -project ClaudeVision.xcodeproj -scheme ClaudeVision
+
+      - name: Select non-secret build settings
+        shell: bash
+        run: |
+          team="${IOS_DEVELOPMENT_TEAM:-}"
+          bundle_id="${IOS_BUNDLE_IDENTIFIER:-com.example.visionclaude}"
+          if [[ -n "$team" && ! "$team" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::IOS_DEVELOPMENT_TEAM must be a 10-character Apple Team ID."
+            exit 1
+          fi
+          if [[ ! "$bundle_id" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
+            echo "::error::IOS_BUNDLE_IDENTIFIER must be a reverse-DNS bundle identifier."
+            exit 1
+          fi
+          {
+            echo "IOS_DEVELOPMENT_TEAM=$team"
+            echo "IOS_BUNDLE_IDENTIFIER=$bundle_id"
+          } >> "$GITHUB_ENV"
+        env:
+          IOS_DEVELOPMENT_TEAM: ${{ vars.IOS_DEVELOPMENT_TEAM }}
+          IOS_BUNDLE_IDENTIFIER: ${{ vars.IOS_BUNDLE_IDENTIFIER }}
+
+      - name: Build for physical iPhone (unsigned)
+        working-directory: ClaudeVision/ios
+        run: |
+          xcodebuild \
+            -project ClaudeVision.xcodeproj \
+            -scheme ClaudeVision \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM="$IOS_DEVELOPMENT_TEAM" \
+            PRODUCT_BUNDLE_IDENTIFIER="$IOS_BUNDLE_IDENTIFIER" \
+            build
+
+      - name: Package and verify unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/ClaudeVision.app"
+          executable="$app/ClaudeVision"
+          ipa="$RUNNER_TEMP/VisionClaude-unsigned-arm64.ipa"
+          staging="$RUNNER_TEMP/ipa-staging"
+
+          test -d "$app"
+          test -f "$executable"
+          xcrun lipo -verify_arch arm64 "$executable"
+          mkdir -p "$staging/Payload"
+          ditto "$app" "$staging/Payload/ClaudeVision.app"
+          ditto -c -k --sequesterRsrc --keepParent "$staging/Payload" "$ipa"
+          unzip -t "$ipa"
+          unzip -l "$ipa" | grep -q 'Payload/ClaudeVision.app/Info.plist'
+
+          {
+            echo "## iOS build result"
+            echo
+            echo "- Compilation: **passed** for the physical-device iOS SDK and ARM64."
+            echo "- Packaging: **passed**; the artifact is an unsigned IPA container."
+            echo "- Code signing and provisioning: **not performed**."
+            echo "- Device installability and glasses behavior: **not verified**."
+            echo "- Team ID configured: **$([ -n "$IOS_DEVELOPMENT_TEAM" ] && echo yes || echo no)**."
+            echo "- Bundle identifier: \`$IOS_BUNDLE_IDENTIFIER\`."
+            echo
+            echo "An unsigned IPA is not directly installable. A matching Apple signing identity and provisioning profile are still required."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: visionclaude-unsigned-arm64-ipa
+          path: ${{ runner.temp }}/VisionClaude-unsigned-arm64.ipa
+          if-no-files-found: error
+          retention-days: 14
