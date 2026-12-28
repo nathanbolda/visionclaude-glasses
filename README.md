@@ -48,6 +48,10 @@ This is a fixed and updated version of [VisionClaude](https://github.com/mrdulas
 
 `setup.sh` installs Bun and XcodeGen for you if they're missing.
 
+### Windows
+
+The Claude Code backend can run in WSL2 or a Linux VM; Xcode and iOS signing still require Apple's supported tooling and signing. See [WINDOWS_SETUP.md](WINDOWS_SETUP.md) for Windows backend setup, iPhone installation options, and free-signing limitations. GitHub Actions can produce an unsigned ARM64 IPA, but it is not directly installable until signed with a matching Apple provisioning profile.
+
 ---
 
 ## Setup
